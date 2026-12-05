@@ -177,6 +177,18 @@ type poolCommon struct {
 	// state is used to notice the pool to closed itself.
 	state int32
 
+	// stateMu serializes lifecycle transitions (Release, Reboot and
+	// ReleaseContext). In particular, it makes the publish of the OPENED
+	// state in Reboot atomic with the reset of allDone/once and the
+	// respawn of the purge/ticktock goroutines, so a concurrent Release
+	// can neither slip in between and leave the pool CLOSED with a fresh,
+	// never-closed allDone channel, nor race on stopPurge/stopTicktock/
+	// allDone/once. The waits in Reboot/ReleaseContext stay outside this
+	// mutex: they only depend on workers exiting and on goroutines that
+	// Release has already asked to stop, so no lifecycle call can block
+	// on a transition that needs stateMu.
+	stateMu sync.Mutex
+
 	// cond for waiting to get an idle worker.
 	cond *sync.Cond
 
@@ -382,6 +394,13 @@ func (p *poolCommon) IsClosed() bool {
 
 // Release closes this pool and releases the worker queue.
 func (p *poolCommon) Release() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.release()
+}
+
+// release closes this pool, assuming stateMu is held.
+func (p *poolCommon) release() {
 	if !atomic.CompareAndSwapInt32(&p.state, OPENED, CLOSED) {
 		return
 	}
@@ -429,31 +448,40 @@ func (p *poolCommon) ReleaseTimeout(timeout time.Duration) error {
 // Note that if the context is nil, it is the same as Release,
 // just return immediately without waiting for all workers to exit.
 func (p *poolCommon) ReleaseContext(ctx context.Context) error {
+	p.stateMu.Lock()
 	if p.IsClosed() || (!p.options.DisablePurge && p.stopPurge == nil) || p.stopTicktock == nil {
+		p.stateMu.Unlock()
 		return ErrPoolClosed
 	}
 
-	p.Release()
+	p.release()
 
 	// Don't wait for all workers to exit, just return immediately if the context is nil.
 	if ctx == nil {
+		p.stateMu.Unlock()
 		return nil
 	}
 
+	// Capture the channels while holding stateMu: Reboot replaces
+	// allDone/purgeCtx/ticktockCtx, so the wait loop below must observe the
+	// generation this Release stopped, not a rebooted one.
+	allDoneCh := p.allDone
 	var purgeCh <-chan struct{}
 	if !p.options.DisablePurge {
 		purgeCh = p.purgeCtx.Done()
 	} else {
 		purgeCh = p.allDone
 	}
+	ticktockCh := p.ticktockCtx.Done()
+	p.stateMu.Unlock()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-p.allDone:
+		case <-allDoneCh:
 			<-purgeCh
-			<-p.ticktockCtx.Done()
+			<-ticktockCh
 			if p.Running() == 0 &&
 				(p.options.DisablePurge || atomic.LoadInt32(&p.purgeDone) == 1) &&
 				atomic.LoadInt32(&p.ticktockDone) == 1 {
@@ -465,8 +493,10 @@ func (p *poolCommon) ReleaseContext(ctx context.Context) error {
 
 // Reboot reboots a closed pool, it does nothing if the pool is not closed.
 // If you intend to reboot a closed pool, use ReleaseTimeout() instead of
-// Release() to ensure that all workers are stopped and resource are released
-// before rebooting, otherwise you may run into data race.
+// Release() to ensure that all workers are stopped and resources are released
+// before rebooting. Lifecycle transitions (Release, Reboot, ReleaseContext)
+// are serialized, so a concurrent Release cannot slip in between Reboot
+// publishing the OPENED state and resetting the pool (see issue #405).
 func (p *poolCommon) Reboot() {
 	if atomic.LoadInt32(&p.state) != CLOSED {
 		return
@@ -488,6 +518,14 @@ func (p *poolCommon) Reboot() {
 		runtime.Gosched()
 	}
 
+	// Publish OPENED and reset the lifecycle state atomically under
+	// stateMu: a concurrent Release must not slip in between the CAS and
+	// the reset below, or the pool would end up CLOSED with a fresh,
+	// never-closed allDone channel and leaked purge/ticktock goroutines
+	// (see issue #405). A Release that arrives while stateMu is held
+	// runs right after the reset and cleanly closes the rebooted pool.
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
 	if !atomic.CompareAndSwapInt32(&p.state, CLOSED, OPENED) {
 		return
 	}
