@@ -84,7 +84,7 @@ ants.Submit(func(){})
 ```
 
 ### Tune pool capacity at runtime
-You can tune the capacity of `ants` pool at runtime with `ants.Tune`:
+Use `pool.Tune` to change a pool's capacity at runtime:
 
 ``` go
 pool.Tune(1000) // Tune its capacity to 1000
@@ -92,6 +92,8 @@ pool.Tune(100000) // Tune its capacity to 100000
 ```
 
 Don't worry about the contention problems in this case, the method here is thread-safe (or should be called goroutine-safe).
+
+`Tune` has no effect on unlimited pools or pools created with `ants.WithPreAlloc(true)`.
 
 ### Pre-malloc goroutine queue in pool
 

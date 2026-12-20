@@ -85,7 +85,7 @@ ants.Submit(func(){})
 ```
 
 ### 动态调整 goroutine 池容量
-需要动态调整 pool 容量可以通过调用 `ants.Tune`：
+需要动态调整 pool 容量可以通过调用 `pool.Tune`：
 
 ``` go
 pool.Tune(1000) // Tune its capacity to 1000
@@ -93,6 +93,8 @@ pool.Tune(100000) // Tune its capacity to 100000
 ```
 
 该方法是线程安全的。
+
+对于无容量限制的池或使用 `ants.WithPreAlloc(true)` 创建的池，调用 `Tune` 不会改变其容量。
 
 ### 预先分配 goroutine 队列内存
 
