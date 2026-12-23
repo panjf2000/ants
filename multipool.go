@@ -126,7 +126,9 @@ func (mp *MultiPool) next(lbs LoadBalancingStrategy) (idx int) {
 	case LeastTasks:
 		leastTasks := math.MaxInt32
 		for i, pool := range mp.pools {
-			if n := pool.Running(); n < leastTasks {
+			// Count the callers blocked waiting for a worker too, otherwise every
+			// caller queues on the first pool once all workers are busy.
+			if n := pool.Running() + pool.Waiting(); n < leastTasks {
 				leastTasks = n
 				idx = i
 			}

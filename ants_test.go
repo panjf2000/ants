@@ -1566,6 +1566,78 @@ func TestMultiPoolWithFuncGeneric(t *testing.T) {
 	mp.Tune(10)
 }
 
+type leastTasksMultiPool interface {
+	Waiting() int
+	WaitingByIndex(idx int) (int, error)
+	ReleaseTimeout(timeout time.Duration) error
+}
+
+// testMultiPoolLeastTasksSpreadsWaiting saturates a LeastTasks multi-pool of
+// two single-worker pools and checks that the blocked submissions are spread
+// over both pools instead of all queueing on the first one.
+func testMultiPoolLeastTasksSpreadsWaiting(t *testing.T, mp leastTasksMultiPool, submit func(task func()) error) {
+	block0, block1 := make(chan struct{}), make(chan struct{})
+	var unblock0, unblock1 sync.Once
+	release0 := func() { unblock0.Do(func() { close(block0) }) }
+	release1 := func() { unblock1.Do(func() { close(block1) }) }
+	defer release0()
+	defer release1()
+
+	require.NoError(t, submit(func() { <-block0 }))
+	require.NoError(t, submit(func() { <-block1 }))
+
+	// Both workers are busy, so these submissions block in the pools they're sent to.
+	done := make(chan struct{}, 2)
+	for i := 1; i <= 2; i++ {
+		go func() {
+			_ = submit(func() { done <- struct{}{} })
+		}()
+		n := i
+		require.Eventually(t, func() bool { return mp.Waiting() == n }, time.Second, time.Millisecond)
+	}
+	for i := 0; i < 2; i++ {
+		n, err := mp.WaitingByIndex(i)
+		require.NoError(t, err)
+		require.EqualValuesf(t, 1, n, "waiting tasks in pool %d", i)
+	}
+
+	// Freeing the second pool runs the task waiting there while the first pool is still busy.
+	release1()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("task waiting for the free pool did not run")
+	}
+
+	release0()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("task waiting for the first pool did not run")
+	}
+	require.NoError(t, mp.ReleaseTimeout(time.Second))
+}
+
+func TestMultiPoolLeastTasksSpreadsWaiting(t *testing.T) {
+	t.Run("MultiPool", func(t *testing.T) {
+		mp, err := ants.NewMultiPool(2, 1, ants.LeastTasks)
+		require.NoError(t, err)
+		testMultiPoolLeastTasksSpreadsWaiting(t, mp, mp.Submit)
+	})
+
+	t.Run("MultiPoolWithFunc", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFunc(2, 1, func(arg any) { arg.(func())() }, ants.LeastTasks)
+		require.NoError(t, err)
+		testMultiPoolLeastTasksSpreadsWaiting(t, mp, func(task func()) error { return mp.Invoke(task) })
+	})
+
+	t.Run("MultiPoolWithFuncGeneric", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFuncGeneric(2, 1, func(task func()) { task() }, ants.LeastTasks)
+		require.NoError(t, err)
+		testMultiPoolLeastTasksSpreadsWaiting(t, mp, mp.Invoke)
+	})
+}
+
 func TestMultiPoolReleaseContext(t *testing.T) {
 	mp, err := ants.NewMultiPool(10, 5, ants.RoundRobin)
 	require.NoError(t, err)
