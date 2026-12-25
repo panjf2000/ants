@@ -62,7 +62,9 @@ func (w *goWorkerWithFunc) run() {
 				}
 			}
 			// Call Signal() here in case there are goroutines waiting for available workers.
+			w.pool.lock.Lock()
 			w.pool.cond.Signal()
+			w.pool.lock.Unlock()
 		}()
 
 		for arg := range w.arg {

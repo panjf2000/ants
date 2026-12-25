@@ -1888,3 +1888,170 @@ func TestRebootNewPoolWithPreAllocCalc(t *testing.T) {
 	wg.Wait()
 	require.EqualValues(t, 499500, sum, "The result should be 499500")
 }
+
+type wakeupTestPool interface {
+	Running() int
+	Waiting() int
+	Cap() int
+	Free() int
+	Release()
+}
+
+type tunableWakeupTestPool interface {
+	wakeupTestPool
+	Tune(size int)
+}
+
+// testWorkerExitLostWakeup verifies that a worker exiting via panic never loses
+// its cond.Signal() wakeup to a caller entering retrieveWorker().
+func testWorkerExitLostWakeup(t *testing.T, p wakeupTestPool, submit func(func()) error) {
+	t.Helper()
+
+	const iterations = 5000
+	for i := 0; i < iterations; i++ {
+		aboutToPanic := make(chan struct{})
+		nextDone := make(chan struct{})
+		subDone := make(chan struct{})
+
+		require.NoError(t, submit(func() {
+			close(aboutToPanic)
+			panic("boom")
+		}))
+
+		go func() {
+			defer close(subDone)
+			<-aboutToPanic
+			_ = submit(func() {
+				close(nextDone)
+			})
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-nextDone:
+			timer.Stop()
+			<-subDone
+		case <-timer.C:
+			t.Fatalf("iter %d: worker exit lost wakeup deadlock (Running=%d Waiting=%d Cap=%d Free=%d)",
+				i, p.Running(), p.Waiting(), p.Cap(), p.Free())
+		}
+	}
+}
+
+// testTuneScaleUpLostWakeup verifies that scaling a saturated pool up via Tune
+// never loses its cond.Signal()/cond.Broadcast() wakeup to a caller entering retrieveWorker().
+func testTuneScaleUpLostWakeup(t *testing.T, p tunableWakeupTestPool, submit func(func()) error) {
+	t.Helper()
+
+	hold := make(chan struct{})
+	started := make(chan struct{})
+	require.NoError(t, submit(func() {
+		close(started)
+		<-hold
+	}))
+	<-started
+	defer close(hold)
+
+	const iterations = 5000
+	for i := 0; i < iterations; i++ {
+		start := make(chan struct{})
+		taskStarted := make(chan struct{})
+		taskRelease := make(chan struct{})
+		var submitWG sync.WaitGroup
+		submitWG.Add(1)
+		go func() {
+			defer submitWG.Done()
+			<-start
+			_ = submit(func() {
+				close(taskStarted)
+				<-taskRelease
+			})
+		}()
+
+		close(start)
+		runtime.Gosched()
+		p.Tune(2)
+
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-taskStarted:
+			timer.Stop()
+		case <-timer.C:
+			t.Fatalf("iter %d: Tune scale-up lost wakeup deadlock (Running=%d Waiting=%d Cap=%d Free=%d)",
+				i, p.Running(), p.Waiting(), p.Cap(), p.Free())
+		}
+		submitWG.Wait()
+
+		// Scale back down before releasing the second task so its worker exits in revertWorker.
+		p.Tune(1)
+		close(taskRelease)
+		for p.Running() > 1 {
+			runtime.Gosched()
+		}
+	}
+}
+
+func TestWorkerExitLostWakeup(t *testing.T) {
+	t.Run("Pool", func(t *testing.T) {
+		p, err := ants.NewPool(1, ants.WithDisablePurge(true), ants.WithPanicHandler(func(_ any) {}))
+		require.NoError(t, err)
+		defer p.Release()
+		testWorkerExitLostWakeup(t, p, p.Submit)
+	})
+
+	t.Run("PoolWithFunc", func(t *testing.T) {
+		p, err := ants.NewPoolWithFunc(1, func(arg any) { arg.(func())() }, ants.WithDisablePurge(true), ants.WithPanicHandler(func(_ any) {}))
+		require.NoError(t, err)
+		defer p.Release()
+		testWorkerExitLostWakeup(t, p, func(fn func()) error { return p.Invoke(fn) })
+	})
+
+	t.Run("PoolWithFuncGeneric", func(t *testing.T) {
+		p, err := ants.NewPoolWithFuncGeneric(1, func(fn func()) { fn() }, ants.WithDisablePurge(true), ants.WithPanicHandler(func(_ any) {}))
+		require.NoError(t, err)
+		defer p.Release()
+		testWorkerExitLostWakeup(t, p, p.Invoke)
+	})
+
+	t.Run("PoolWithDefaultPurge", func(t *testing.T) {
+		// Even with purge enabled, a busy worker keeps Running() > 0 so
+		// purgeStaleWorkers never treats the pool as dormant.
+		p, err := ants.NewPool(2, ants.WithPanicHandler(func(_ any) {}))
+		require.NoError(t, err)
+		defer p.Release()
+
+		hold := make(chan struct{})
+		started := make(chan struct{})
+		require.NoError(t, p.Submit(func() {
+			close(started)
+			<-hold
+		}))
+		<-started
+		defer close(hold)
+
+		testWorkerExitLostWakeup(t, p, p.Submit)
+	})
+}
+
+func TestTuneScaleUpLostWakeup(t *testing.T) {
+	t.Run("Pool", func(t *testing.T) {
+		p, err := ants.NewPool(1, ants.WithDisablePurge(true))
+		require.NoError(t, err)
+		defer p.Release()
+		testTuneScaleUpLostWakeup(t, p, p.Submit)
+	})
+
+	t.Run("PoolWithFunc", func(t *testing.T) {
+		p, err := ants.NewPoolWithFunc(1, func(arg any) { arg.(func())() }, ants.WithDisablePurge(true))
+		require.NoError(t, err)
+		defer p.Release()
+		testTuneScaleUpLostWakeup(t, p, func(fn func()) error { return p.Invoke(fn) })
+	})
+
+	t.Run("PoolWithFuncGeneric", func(t *testing.T) {
+		p, err := ants.NewPoolWithFuncGeneric(1, func(fn func()) { fn() }, ants.WithDisablePurge(true))
+		require.NoError(t, err)
+		defer p.Release()
+		testTuneScaleUpLostWakeup(t, p, p.Invoke)
+	})
+}
