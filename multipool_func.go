@@ -116,10 +116,14 @@ func (mp *MultiPoolWithFunc) RunningByIndex(idx int) (int, error) {
 	return mp.pools[idx].Running(), nil
 }
 
-// Free returns the number of available workers across all pools.
+// Free returns the number of available workers across all pools, -1 indicates this multi-pool is unlimited.
 func (mp *MultiPoolWithFunc) Free() (n int) {
 	for _, pool := range mp.pools {
-		n += pool.Free()
+		free := pool.Free()
+		if free < 0 {
+			return -1
+		}
+		n += free
 	}
 	return
 }
@@ -148,10 +152,14 @@ func (mp *MultiPoolWithFunc) WaitingByIndex(idx int) (int, error) {
 	return mp.pools[idx].Waiting(), nil
 }
 
-// Cap returns the capacity of this multi-pool.
+// Cap returns the capacity of this multi-pool, -1 indicates this multi-pool is unlimited.
 func (mp *MultiPoolWithFunc) Cap() (n int) {
 	for _, pool := range mp.pools {
-		n += pool.Cap()
+		capacity := pool.Cap()
+		if capacity < 0 {
+			return -1
+		}
+		n += capacity
 	}
 	return
 }
