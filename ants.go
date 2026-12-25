@@ -361,18 +361,24 @@ func (p *poolCommon) Cap() int {
 
 // Tune changes the capacity of this pool, note that it is noneffective to the infinite or pre-allocation pool.
 func (p *poolCommon) Tune(size int) {
+	if p.Cap() == -1 || size <= 0 || p.options.PreAlloc {
+		return
+	}
+	p.lock.Lock()
 	capacity := p.Cap()
-	if capacity == -1 || size <= 0 || size == capacity || p.options.PreAlloc {
+	if size == capacity {
+		p.lock.Unlock()
 		return
 	}
 	atomic.StoreInt32(&p.capacity, int32(size))
 	if size > capacity {
 		if size-capacity == 1 {
 			p.cond.Signal()
-			return
+		} else {
+			p.cond.Broadcast()
 		}
-		p.cond.Broadcast()
 	}
+	p.lock.Unlock()
 }
 
 // IsClosed indicates whether the pool is closed.
@@ -550,7 +556,9 @@ retry:
 // revertWorker puts a worker back into free pool, recycling the goroutines.
 func (p *poolCommon) revertWorker(worker worker) bool {
 	if capacity := p.Cap(); (capacity > 0 && p.Running() > capacity) || p.IsClosed() {
+		p.lock.Lock()
 		p.cond.Broadcast()
+		p.lock.Unlock()
 		return false
 	}
 
