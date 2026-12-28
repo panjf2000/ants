@@ -171,11 +171,10 @@ func (mp *MultiPool) RunningByIndex(idx int) (int, error) {
 // Free returns the number of available workers across all pools, -1 indicates this multi-pool is unlimited.
 func (mp *MultiPool) Free() (n int) {
 	for _, pool := range mp.pools {
-		free := pool.Free()
-		if free < 0 {
+		if pool.Cap() < 0 {
 			return -1
 		}
-		n += free
+		n += pool.Free()
 	}
 	return
 }
