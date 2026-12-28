@@ -1891,27 +1891,20 @@ func TestRebootNewPoolWithPreAllocCalc(t *testing.T) {
 	require.EqualValues(t, 499500, sum, "The result should be 499500")
 }
 
-func TestPoolSizeAboveMaxInt32IsClamped(t *testing.T) {
+func TestPoolSizeAboveMaxInt32Panics(t *testing.T) {
 	if strconv.IntSize == 32 {
 		t.Skip("pool size above math.MaxInt32 is not representable on 32-bit platforms")
 	}
 
-	p, err := ants.NewPool(math.MaxInt32+1, ants.WithNonblocking(true))
+	require.PanicsWithValue(t, "pool size must not exceed math.MaxInt32", func() {
+		_, _ = ants.NewPool(math.MaxInt32 + 1)
+	})
+
+	p, err := ants.NewPool(1)
 	require.NoError(t, err)
 	defer p.Release()
-	require.Equal(t, math.MaxInt32, p.Cap())
-
-	done := make(chan struct{})
-	require.NoError(t, p.Submit(func() { close(done) }))
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("task submitted to a pool sized above math.MaxInt32 did not run")
-	}
-
-	p2, err := ants.NewPool(1)
-	require.NoError(t, err)
-	defer p2.Release()
-	p2.Tune(math.MaxInt32 + 1)
-	require.Equal(t, math.MaxInt32, p2.Cap())
+	require.PanicsWithValue(t, "pool size must not exceed math.MaxInt32", func() {
+		p.Tune(math.MaxInt32 + 1)
+	})
+	require.Equal(t, 1, p.Cap())
 }

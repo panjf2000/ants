@@ -208,10 +208,9 @@ func newPool(size int, options ...Option) (*poolCommon, error) {
 	if size <= 0 {
 		size = -1
 	} else if size > math.MaxInt32 {
-		// Capacity is stored as int32; clamp instead of letting the
-		// conversion wrap around to a negative capacity that no
-		// worker can ever satisfy.
-		size = math.MaxInt32
+		// Capacity is stored as int32, so a larger size would wrap around
+		// to a negative capacity that no worker can ever satisfy.
+		panic("pool size must not exceed math.MaxInt32")
 	}
 
 	opts := loadOptions(options...)
@@ -371,7 +370,7 @@ func (p *poolCommon) Tune(size int) {
 		return
 	}
 	if size > math.MaxInt32 {
-		size = math.MaxInt32
+		panic("pool size must not exceed math.MaxInt32")
 	}
 	if size == capacity {
 		return
