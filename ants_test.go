@@ -1618,6 +1618,29 @@ func testMultiPoolLeastTasksSpreadsWaiting(t *testing.T, mp leastTasksMultiPool,
 	require.NoError(t, mp.ReleaseTimeout(time.Second))
 }
 
+func TestMultiPoolUnlimitedFreeAndCap(t *testing.T) {
+	// A single unlimited pool reports -1 from Free and Cap; a multi-pool
+	// made of unlimited pools must report the same sentinel instead of
+	// summing the per-pool -1 values.
+	mp, err := ants.NewMultiPool(3, -1, ants.RoundRobin)
+	require.NoError(t, err)
+	defer func() { _ = mp.ReleaseTimeout(time.Second) }()
+	require.EqualValues(t, -1, mp.Free())
+	require.EqualValues(t, -1, mp.Cap())
+
+	mpf, err := ants.NewMultiPoolWithFunc(3, -1, func(any) {}, ants.LeastTasks)
+	require.NoError(t, err)
+	defer func() { _ = mpf.ReleaseTimeout(time.Second) }()
+	require.EqualValues(t, -1, mpf.Free())
+	require.EqualValues(t, -1, mpf.Cap())
+
+	mpg, err := ants.NewMultiPoolWithFuncGeneric(3, -1, func(int) {}, ants.RoundRobin)
+	require.NoError(t, err)
+	defer func() { _ = mpg.ReleaseTimeout(time.Second) }()
+	require.EqualValues(t, -1, mpg.Free())
+	require.EqualValues(t, -1, mpg.Cap())
+}
+
 func TestMultiPoolLeastTasksSpreadsWaiting(t *testing.T) {
 	t.Run("MultiPool", func(t *testing.T) {
 		mp, err := ants.NewMultiPool(2, 1, ants.LeastTasks)
