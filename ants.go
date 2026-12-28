@@ -207,6 +207,10 @@ type poolCommon struct {
 func newPool(size int, options ...Option) (*poolCommon, error) {
 	if size <= 0 {
 		size = -1
+	} else if size > math.MaxInt32 {
+		// Capacity is stored as int32, so a larger size would wrap around
+		// to a negative capacity that no worker can ever satisfy.
+		panic("pool size must not exceed math.MaxInt32")
 	}
 
 	opts := loadOptions(options...)
@@ -362,7 +366,13 @@ func (p *poolCommon) Cap() int {
 // Tune changes the capacity of this pool, note that it is noneffective to the infinite or pre-allocation pool.
 func (p *poolCommon) Tune(size int) {
 	capacity := p.Cap()
-	if capacity == -1 || size <= 0 || size == capacity || p.options.PreAlloc {
+	if capacity == -1 || size <= 0 || p.options.PreAlloc {
+		return
+	}
+	if size > math.MaxInt32 {
+		panic("pool size must not exceed math.MaxInt32")
+	}
+	if size == capacity {
 		return
 	}
 	atomic.StoreInt32(&p.capacity, int32(size))

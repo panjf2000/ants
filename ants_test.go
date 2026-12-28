@@ -25,8 +25,10 @@ package ants_test
 import (
 	"context"
 	"log"
+	"math"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1910,4 +1912,22 @@ func TestRebootNewPoolWithPreAllocCalc(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 499500, sum, "The result should be 499500")
+}
+
+func TestPoolSizeAboveMaxInt32Panics(t *testing.T) {
+	if strconv.IntSize == 32 {
+		t.Skip("pool size above math.MaxInt32 is not representable on 32-bit platforms")
+	}
+
+	require.PanicsWithValue(t, "pool size must not exceed math.MaxInt32", func() {
+		_, _ = ants.NewPool(math.MaxInt32 + 1)
+	})
+
+	p, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer p.Release()
+	require.PanicsWithValue(t, "pool size must not exceed math.MaxInt32", func() {
+		p.Tune(math.MaxInt32 + 1)
+	})
+	require.Equal(t, 1, p.Cap())
 }
