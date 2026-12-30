@@ -1931,3 +1931,23 @@ func TestPoolSizeAboveMaxInt32Panics(t *testing.T) {
 	})
 	require.Equal(t, 1, p.Cap())
 }
+
+func TestMultiPoolRebootRoundRobinStartsAtFirstPool(t *testing.T) {
+	mp, err := ants.NewMultiPool(3, 1, ants.RoundRobin)
+	require.NoError(t, err)
+	require.NoError(t, mp.ReleaseTimeout(time.Second))
+	mp.Reboot()
+	defer func() { _ = mp.ReleaseTimeout(time.Second) }()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	require.NoError(t, mp.Submit(func() {
+		close(started)
+		<-release
+	}))
+	<-started
+	running, err := mp.RunningByIndex(0)
+	require.NoError(t, err)
+	require.Equal(t, 1, running, "first task after Reboot should go to the first pool, like a fresh MultiPool")
+	close(release)
+}
