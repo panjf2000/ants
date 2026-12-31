@@ -1205,6 +1205,26 @@ func TestRestCodeCoverage(t *testing.T) {
 		p5.Running())
 }
 
+func TestPoolFreeAfterDownsize(t *testing.T) {
+	p, err := ants.NewPool(2)
+	require.NoError(t, err)
+	defer p.Release()
+
+	// Keep both workers busy while the capacity changes.
+	done := make(chan struct{})
+	defer close(done)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, p.Submit(func() { <-done }))
+	}
+
+	p.Tune(1)
+	require.Equal(t, 2, p.Running())
+	require.Equal(t, 0, p.Free())
+
+	p.Tune(3)
+	require.Equal(t, 1, p.Free())
+}
+
 func TestPoolTuneScaleUp(t *testing.T) {
 	c := make(chan struct{})
 	// Test Pool
