@@ -1643,6 +1643,45 @@ func TestMultiPoolUnlimitedFreeAndCap(t *testing.T) {
 	require.EqualValues(t, -1, mpg.Cap())
 }
 
+// Keep the first worker busy while the second returns to its pool. Both
+// pools still report one running worker, but only the first has work.
+func TestMultiPoolLeastTasksReusesIdleWorker(t *testing.T) {
+	opts := []ants.Option{ants.WithNonblocking(true), ants.WithDisablePurge(true)}
+	check := func(t *testing.T, mp leastTasksMultiPool, submit func(func()) error) {
+		t.Helper()
+		block := make(chan struct{})
+		defer func() {
+			close(block)
+			require.NoError(t, mp.ReleaseTimeout(time.Second))
+		}()
+
+		require.NoError(t, submit(func() { <-block }))
+		require.NoError(t, submit(func() {}))
+
+		// Returning to the idle queue happens after the task completes.
+		// Allow time for it, without releasing the first worker.
+		require.Eventually(t, func() bool {
+			return submit(func() {}) == nil
+		}, time.Second, time.Millisecond)
+	}
+
+	t.Run("MultiPool", func(t *testing.T) {
+		mp, err := ants.NewMultiPool(2, 1, ants.LeastTasks, opts...)
+		require.NoError(t, err)
+		check(t, mp, mp.Submit)
+	})
+	t.Run("MultiPoolWithFunc", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFunc(2, 1, func(arg any) { arg.(func())() }, ants.LeastTasks, opts...)
+		require.NoError(t, err)
+		check(t, mp, func(task func()) error { return mp.Invoke(task) })
+	})
+	t.Run("MultiPoolWithFuncGeneric", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFuncGeneric(2, 1, func(task func()) { task() }, ants.LeastTasks, opts...)
+		require.NoError(t, err)
+		check(t, mp, mp.Invoke)
+	})
+}
+
 func TestMultiPoolLeastTasksSpreadsWaiting(t *testing.T) {
 	t.Run("MultiPool", func(t *testing.T) {
 		mp, err := ants.NewMultiPool(2, 1, ants.LeastTasks)

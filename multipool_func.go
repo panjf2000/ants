@@ -61,6 +61,7 @@ func NewMultiPoolWithFunc(size, sizePerPool int, fn func(any), lbs LoadBalancing
 			}
 			return nil, err
 		}
+		pool.enableIdleTracking()
 		pools[i] = pool
 	}
 	return &MultiPoolWithFunc{pools: pools, index: math.MaxUint32, lbs: lbs}, nil
@@ -73,9 +74,10 @@ func (mp *MultiPoolWithFunc) next(lbs LoadBalancingStrategy) (idx int) {
 	case LeastTasks:
 		leastTasks := math.MaxInt32
 		for i, pool := range mp.pools {
-			// Count the callers blocked waiting for a worker too, otherwise every
-			// caller queues on the first pool once all workers are busy.
-			if n := pool.Running() + pool.Waiting(); n < leastTasks {
+			if n := pool.pendingTasks(); n < leastTasks {
+				if n <= 0 {
+					return i
+				}
 				leastTasks = n
 				idx = i
 			}

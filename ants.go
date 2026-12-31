@@ -168,6 +168,10 @@ type poolCommon struct {
 	// running is the number of the currently running goroutines.
 	running int32
 
+	// idle is a snapshot of the number of workers in the queue.
+	idle      int32
+	trackIdle bool
+
 	// lock for protecting the worker queue.
 	lock sync.Locker
 
@@ -275,6 +279,7 @@ func (p *poolCommon) purgeStaleWorkers() {
 		var isDormant bool
 		p.lock.Lock()
 		staleWorkers := p.workers.refresh(p.options.ExpiryDuration)
+		p.recordIdle()
 		n := p.Running()
 		isDormant = n == 0 || n == len(staleWorkers)
 		p.lock.Unlock()
@@ -407,6 +412,7 @@ func (p *poolCommon) Release() {
 
 	p.lock.Lock()
 	p.workers.reset()
+	p.recordIdle()
 	p.lock.Unlock()
 
 	// There might be some callers waiting in retrieveWorker(), so we need to wake them up to prevent
@@ -518,6 +524,27 @@ func (p *poolCommon) addWaiting(delta int) {
 	atomic.AddInt32(&p.waiting, int32(delta))
 }
 
+// pendingTasks counts workers with an assigned task and callers waiting for
+// one. Running also includes idle workers until they are purged.
+func (p *poolCommon) pendingTasks() int {
+	return p.Running() + p.Waiting() - int(atomic.LoadInt32(&p.idle))
+}
+
+// Only multi-pools use this count. The purge goroutine may already be running.
+func (p *poolCommon) enableIdleTracking() {
+	p.lock.Lock()
+	p.trackIdle = true
+	p.lock.Unlock()
+}
+
+// recordIdle publishes the queue length while holding the pool lock so
+// LeastTasks can sample it without locking every pool on each submission.
+func (p *poolCommon) recordIdle() {
+	if p.trackIdle {
+		atomic.StoreInt32(&p.idle, int32(p.workers.len()))
+	}
+}
+
 // retrieveWorker returns an available worker to run the tasks.
 func (p *poolCommon) retrieveWorker() (w worker, err error) {
 	p.lock.Lock()
@@ -525,6 +552,7 @@ func (p *poolCommon) retrieveWorker() (w worker, err error) {
 retry:
 	// First try to fetch the worker from the queue.
 	if w = p.workers.detach(); w != nil {
+		p.recordIdle()
 		p.lock.Unlock()
 		return
 	}
@@ -577,6 +605,7 @@ func (p *poolCommon) revertWorker(worker worker) bool {
 		p.lock.Unlock()
 		return false
 	}
+	p.recordIdle()
 	// Notify the invoker stuck in 'retrieveWorker()' of there is an available worker in the worker queue.
 	p.cond.Signal()
 	p.lock.Unlock()
