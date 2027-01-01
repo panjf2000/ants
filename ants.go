@@ -350,7 +350,11 @@ func (p *poolCommon) Free() int {
 	if c < 0 {
 		return -1
 	}
-	return c - p.Running()
+	// After a downsize, busy workers may temporarily exceed the new capacity.
+	if free := c - p.Running(); free > 0 {
+		return free
+	}
+	return 0
 }
 
 // Waiting returns the number of tasks waiting to be executed.
