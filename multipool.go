@@ -49,37 +49,76 @@ type contextReleaser interface {
 	ReleaseContext(ctx context.Context) error
 }
 
-func releasePools(ctx context.Context, pools []contextReleaser) error {
-	errCh := make(chan error, len(pools))
+type multiPoolReleaseError struct {
+	errs []error
+}
+
+func (e *multiPoolReleaseError) Error() string {
+	var errStr strings.Builder
+	for i, err := range e.errs {
+		if i > 0 {
+			errStr.WriteString(" | ")
+		}
+		errStr.WriteString(err.Error())
+	}
+	return errStr.String()
+}
+
+func (e *multiPoolReleaseError) Unwrap() []error {
+	errs := make([]error, len(e.errs))
+	copy(errs, e.errs)
+	return errs
+}
+
+func (e *multiPoolReleaseError) Is(target error) bool {
+	for _, err := range e.errs {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *multiPoolReleaseError) As(target any) bool {
+	for _, err := range e.errs {
+		if errors.As(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func releasePools(ctx context.Context, pools []contextReleaser, onDeadline error) error {
+	errs := make([]error, len(pools))
 	var wg errgroup.Group
 	for i, pool := range pools {
-		func(p contextReleaser, idx int) {
-			wg.Go(func() error {
-				err := p.ReleaseContext(ctx)
-				if err != nil {
-					err = fmt.Errorf("pool %d: %v", idx, err)
-				}
-				errCh <- err
-				return err
-			})
-		}(pool, i)
+		idx, p := i, pool
+		wg.Go(func() error {
+			err := p.ReleaseContext(ctx)
+			if onDeadline != nil && errors.Is(err, context.DeadlineExceeded) {
+				err = onDeadline
+			}
+			if err != nil {
+				errs[idx] = fmt.Errorf("pool %d: %w", idx, err)
+			}
+			return err
+		})
 	}
 
 	_ = wg.Wait()
 
-	var errStr strings.Builder
-	for i := 0; i < len(pools); i++ {
-		if err := <-errCh; err != nil {
-			errStr.WriteString(err.Error())
-			errStr.WriteString(" | ")
+	var failed []error
+	for _, err := range errs {
+		if err != nil {
+			failed = append(failed, err)
 		}
 	}
 
-	if errStr.Len() == 0 {
+	if len(failed) == 0 {
 		return nil
 	}
 
-	return errors.New(strings.TrimSuffix(errStr.String(), " | "))
+	return &multiPoolReleaseError{errs: failed}
 }
 
 // MultiPool consists of multiple pools, from which you will benefit the
@@ -235,12 +274,16 @@ func (mp *MultiPool) IsClosed() bool {
 func (mp *MultiPool) ReleaseTimeout(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return mp.ReleaseContext(ctx)
+	return mp.releaseContext(ctx, ErrTimeout)
 }
 
 // ReleaseContext closes the multi-pool with a context,
 // it waits all pools to be closed before the context is done.
 func (mp *MultiPool) ReleaseContext(ctx context.Context) error {
+	return mp.releaseContext(ctx, nil)
+}
+
+func (mp *MultiPool) releaseContext(ctx context.Context, onDeadline error) error {
 	if !atomic.CompareAndSwapInt32(&mp.state, OPENED, CLOSED) {
 		return ErrPoolClosed
 	}
@@ -249,7 +292,7 @@ func (mp *MultiPool) ReleaseContext(ctx context.Context) error {
 	for i, p := range mp.pools {
 		pools[i] = p
 	}
-	return releasePools(ctx, pools)
+	return releasePools(ctx, pools, onDeadline)
 }
 
 // Reboot reboots a released multi-pool.

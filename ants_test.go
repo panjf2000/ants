@@ -1931,3 +1931,213 @@ func TestPoolSizeAboveMaxInt32Panics(t *testing.T) {
 	})
 	require.Equal(t, 1, p.Cap())
 }
+
+type releaseTestMultiPool interface {
+	Running() int
+	ReleaseTimeout(timeout time.Duration) error
+	ReleaseContext(ctx context.Context) error
+}
+
+func testMultiPoolReleaseTimeoutErr(t *testing.T, mp releaseTestMultiPool, submit func(func()) error) error {
+	t.Helper()
+
+	block := make(chan struct{})
+	started := make(chan struct{}, 2)
+	defer func() {
+		close(block)
+		require.Eventually(t, func() bool {
+			return mp.Running() == 0
+		}, time.Second, time.Millisecond)
+	}()
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, submit(func() {
+			started <- struct{}{}
+			<-block
+		}))
+	}
+	for i := 0; i < 2; i++ {
+		<-started
+	}
+
+	err := mp.ReleaseTimeout(50 * time.Millisecond)
+	require.Error(t, err)
+	sameErr := err
+	require.True(t, err == sameErr)
+	require.False(t, err == ants.ErrTimeout)
+	seen := map[error]bool{err: true}
+	require.True(t, seen[err])
+	require.ErrorIs(t, err, err)
+	require.ErrorIs(t, err, ants.ErrTimeout)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, "pool 0: operation timed out | pool 1: operation timed out", err.Error())
+
+	unwrapper, ok := err.(interface{ Unwrap() []error })
+	require.True(t, ok)
+	unwrapped := unwrapper.Unwrap()
+	require.Len(t, unwrapped, 2)
+	require.ErrorIs(t, unwrapped[0], ants.ErrTimeout)
+	require.ErrorIs(t, unwrapped[1], ants.ErrTimeout)
+	unwrapped[0] = nil
+	require.Len(t, unwrapper.Unwrap(), 2)
+	require.ErrorIs(t, unwrapper.Unwrap()[0], ants.ErrTimeout)
+
+	return err
+}
+
+func testMultiPoolReleaseTimeoutPartialErr(t *testing.T, mp releaseTestMultiPool, submit func(func()) error) error {
+	t.Helper()
+
+	block := make(chan struct{})
+	started := make(chan struct{}, 1)
+	defer func() {
+		close(block)
+		require.Eventually(t, func() bool {
+			return mp.Running() == 0
+		}, time.Second, time.Millisecond)
+	}()
+
+	// Submit one blocking task so only pool 0 times out while pool 1 closes cleanly.
+	require.NoError(t, submit(func() {
+		started <- struct{}{}
+		<-block
+	}))
+	<-started
+
+	err := mp.ReleaseTimeout(200 * time.Millisecond)
+	require.Error(t, err)
+	require.ErrorIs(t, err, err)
+	require.ErrorIs(t, err, ants.ErrTimeout)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, "pool 0: operation timed out", err.Error())
+
+	return err
+}
+
+func testMultiPoolReleaseContextErr(
+	t *testing.T,
+	mp releaseTestMultiPool,
+	submit func(func()) error,
+	newCtx func() (context.Context, context.CancelFunc),
+	wantErr error,
+	wantMsg string,
+) {
+	t.Helper()
+
+	block := make(chan struct{})
+	started := make(chan struct{}, 2)
+	defer func() {
+		close(block)
+		require.Eventually(t, func() bool {
+			return mp.Running() == 0
+		}, time.Second, time.Millisecond)
+	}()
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, submit(func() {
+			started <- struct{}{}
+			<-block
+		}))
+	}
+	for i := 0; i < 2; i++ {
+		<-started
+	}
+
+	ctx, cancel := newCtx()
+	defer cancel()
+
+	err := mp.ReleaseContext(ctx)
+	require.Error(t, err)
+	require.ErrorIs(t, err, wantErr)
+	require.NotErrorIs(t, err, ants.ErrTimeout)
+	require.Equal(t, wantMsg, err.Error())
+}
+
+func TestMultiPoolReleaseTimeoutReturnsErrTimeout(t *testing.T) {
+	t.Run("MultiPool", func(t *testing.T) {
+		mp, err := ants.NewMultiPool(2, 1, ants.RoundRobin)
+		require.NoError(t, err)
+		err1 := testMultiPoolReleaseTimeoutErr(t, mp, mp.Submit)
+
+		mp2, err := ants.NewMultiPool(2, 1, ants.RoundRobin)
+		require.NoError(t, err)
+		err2 := testMultiPoolReleaseTimeoutPartialErr(t, mp2, mp2.Submit)
+		require.True(t, err1 != err2)
+	})
+
+	t.Run("MultiPoolWithFunc", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFunc(2, 1, func(arg any) { arg.(func())() }, ants.RoundRobin)
+		require.NoError(t, err)
+		err1 := testMultiPoolReleaseTimeoutErr(t, mp, func(task func()) error { return mp.Invoke(task) })
+
+		mp2, err := ants.NewMultiPoolWithFunc(2, 1, func(arg any) { arg.(func())() }, ants.RoundRobin)
+		require.NoError(t, err)
+		err2 := testMultiPoolReleaseTimeoutPartialErr(t, mp2, func(task func()) error { return mp2.Invoke(task) })
+		require.True(t, err1 != err2)
+	})
+
+	t.Run("MultiPoolWithFuncGeneric", func(t *testing.T) {
+		mp, err := ants.NewMultiPoolWithFuncGeneric(2, 1, func(task func()) { task() }, ants.RoundRobin)
+		require.NoError(t, err)
+		err1 := testMultiPoolReleaseTimeoutErr(t, mp, mp.Invoke)
+
+		mp2, err := ants.NewMultiPoolWithFuncGeneric(2, 1, func(task func()) { task() }, ants.RoundRobin)
+		require.NoError(t, err)
+		err2 := testMultiPoolReleaseTimeoutPartialErr(t, mp2, mp2.Invoke)
+		require.True(t, err1 != err2)
+	})
+}
+
+func TestMultiPoolReleaseContextPreservesContextErrors(t *testing.T) {
+	runCases := func(t *testing.T, newPool func(t *testing.T) (releaseTestMultiPool, func(func()) error)) {
+		t.Run("Canceled", func(t *testing.T) {
+			mp, submit := newPool(t)
+			testMultiPoolReleaseContextErr(
+				t, mp, submit,
+				func() (context.Context, context.CancelFunc) {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					return ctx, cancel
+				},
+				context.Canceled,
+				"pool 0: context canceled | pool 1: context canceled",
+			)
+		})
+
+		t.Run("DeadlineExceeded", func(t *testing.T) {
+			mp, submit := newPool(t)
+			testMultiPoolReleaseContextErr(
+				t, mp, submit,
+				func() (context.Context, context.CancelFunc) {
+					return context.WithTimeout(context.Background(), 50*time.Millisecond)
+				},
+				context.DeadlineExceeded,
+				"pool 0: context deadline exceeded | pool 1: context deadline exceeded",
+			)
+		})
+	}
+
+	t.Run("MultiPool", func(t *testing.T) {
+		runCases(t, func(t *testing.T) (releaseTestMultiPool, func(func()) error) {
+			mp, err := ants.NewMultiPool(2, 1, ants.RoundRobin)
+			require.NoError(t, err)
+			return mp, mp.Submit
+		})
+	})
+
+	t.Run("MultiPoolWithFunc", func(t *testing.T) {
+		runCases(t, func(t *testing.T) (releaseTestMultiPool, func(func()) error) {
+			mp, err := ants.NewMultiPoolWithFunc(2, 1, func(arg any) { arg.(func())() }, ants.RoundRobin)
+			require.NoError(t, err)
+			return mp, func(task func()) error { return mp.Invoke(task) }
+		})
+	})
+
+	t.Run("MultiPoolWithFuncGeneric", func(t *testing.T) {
+		runCases(t, func(t *testing.T) (releaseTestMultiPool, func(func()) error) {
+			mp, err := ants.NewMultiPoolWithFuncGeneric(2, 1, func(task func()) { task() }, ants.RoundRobin)
+			require.NoError(t, err)
+			return mp, mp.Invoke
+		})
+	})
+}

@@ -179,12 +179,16 @@ func (mp *MultiPoolWithFuncGeneric[T]) IsClosed() bool {
 func (mp *MultiPoolWithFuncGeneric[T]) ReleaseTimeout(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return mp.ReleaseContext(ctx)
+	return mp.releaseContext(ctx, ErrTimeout)
 }
 
 // ReleaseContext closes the multi-pool with a context,
 // it waits all pools to be closed before the context is done.
 func (mp *MultiPoolWithFuncGeneric[T]) ReleaseContext(ctx context.Context) error {
+	return mp.releaseContext(ctx, nil)
+}
+
+func (mp *MultiPoolWithFuncGeneric[T]) releaseContext(ctx context.Context, onDeadline error) error {
 	if !atomic.CompareAndSwapInt32(&mp.state, OPENED, CLOSED) {
 		return ErrPoolClosed
 	}
@@ -193,7 +197,7 @@ func (mp *MultiPoolWithFuncGeneric[T]) ReleaseContext(ctx context.Context) error
 	for i, p := range mp.pools {
 		pools[i] = p
 	}
-	return releasePools(ctx, pools)
+	return releasePools(ctx, pools, onDeadline)
 }
 
 // Reboot reboots a released multi-pool.
